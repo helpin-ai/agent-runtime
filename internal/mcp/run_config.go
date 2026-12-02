@@ -434,6 +434,16 @@ type connectedRunProvider struct {
 // adapter may convert into model-visible tool output.
 type AuthenticationState struct {
 	failure atomic.Pointer[AuthenticationError]
+	// MissingTools lists authorized tools the remote server no longer exposes;
+	// the run continues without them.
+	MissingTools []MissingTool
+}
+
+// MissingTool is an app-authorized MCP tool absent from the server's live list.
+type MissingTool struct {
+	ServerID   string
+	ServerName string
+	Tool       string
 }
 
 func (s *AuthenticationState) Failure() *AuthenticationError {
@@ -629,8 +639,8 @@ func isPrivateAddress(ip net.IP) bool {
 	return shared.Contains(ip)
 }
 
-// PrepareRunTools connects the run's MCP servers, verifies the app-authorized
-// tools exist, and registers an isolated tool overlay. The returned close
+// PrepareRunTools connects the run's MCP servers, registers the app-authorized
+// tools they still expose (recording the rest as missing) in an isolated overlay. The returned close
 // function must remain deferred through adapter execution.
 func PrepareRunTools(ctx context.Context, store agentcore.Store, base *tools.Registry, appID, runID string, cfg RunConfig) (*tools.Registry, map[string]bool, *AuthenticationState, func(), error) {
 	authState := &AuthenticationState{}
@@ -691,8 +701,11 @@ func PrepareRunTools(ctx context.Context, store agentcore.Store, base *tools.Reg
 		for _, policy := range server.Tools {
 			remoteTool := available[policy.Name]
 			if remoteTool == nil {
-				closeAll()
-				return nil, nil, authState, func() {}, fmt.Errorf("MCP server %q does not expose authorized tool %q", server.ServerName, policy.Name)
+				// A stale host-side tool list must not take down every run using this server.
+				slog.WarnContext(ctx, "MCP server does not expose authorized tool; skipping it",
+					"app_id", appID, "run_id", runID, "server_id", server.ServerID, "server_name", server.ServerName, "tool", policy.Name)
+				authState.MissingTools = append(authState.MissingTools, MissingTool{ServerID: server.ServerID, ServerName: server.ServerName, Tool: policy.Name})
+				continue
 			}
 			alias := RunToolAlias(server.ServerName, policy.Name)
 			if _, exists := overlay.Definition(alias); exists {
