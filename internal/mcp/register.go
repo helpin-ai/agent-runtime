@@ -57,7 +57,7 @@ func ProviderRegistrations(ctx context.Context, provider ToolProvider, prefix st
 			RiskLevel:   strings.TrimSpace(providerTool.RiskLevel),
 		}
 		handler := func(ctx context.Context, callCtx tools.CallContext, input json.RawMessage) (json.RawMessage, error) {
-			result, err := provider.CallTool(ctx, originalName, input, tools.CommandExecutionContextFromCallContext(callCtx))
+			result, err := callProviderTool(ctx, provider, exposedName, originalName, input, tools.CommandExecutionContextFromCallContext(callCtx))
 			if err != nil {
 				return nil, err
 			}

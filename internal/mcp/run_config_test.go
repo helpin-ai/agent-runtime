@@ -313,3 +313,49 @@ func TestPrepareRunToolsRecordsUnauthorizedDuringToolCall(t *testing.T) {
 		t.Fatalf("authentication failure = %#v", failure)
 	}
 }
+
+func TestPrepareRunToolsSkipsAuthorizedToolMissingFromServer(t *testing.T) {
+	remote := protocol.NewServer(&protocol.Implementation{Name: "test-mcp", Version: "1.0.0"}, nil)
+	remote.AddTool(&protocol.Tool{Name: "search_logs", InputSchema: map[string]any{"type": "object"}}, func(_ context.Context, _ *protocol.CallToolRequest) (*protocol.CallToolResult, error) {
+		return &protocol.CallToolResult{Content: []protocol.Content{&protocol.TextContent{Text: "ok"}}}, nil
+	})
+	handler := protocol.NewStreamableHTTPHandler(func(*http.Request) *protocol.Server { return remote }, &protocol.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	key := []byte("0123456789abcdef0123456789abcdef")
+	cfg := RunConfig{AllowedHosts: []string{"*"}, CredentialKey: key, AllowHTTP: true, AllowPrivateNetwork: true, ConnectTimeout: time.Second}
+	stored, err := PrepareStoredServers("app", "run-missing", []RunServerRequest{{
+		ServerID: "mcp-1", ServerName: "cs_logs", Transport: agentcore.MCPTransportStreamableHTTP, URL: server.URL,
+		Tools: []RunTool{
+			{Name: "get_post_logs", Access: agentcore.MCPToolAccessRead},
+			{Name: "search_logs", Access: agentcore.MCPToolAccessRead},
+		},
+		Credential: &RunCredential{Type: CredentialBearerToken, AccessToken: "run-token"},
+	}}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memory := store.NewMemory()
+	if err := memory.CreateAgent(context.Background(), &agentcore.Agent{ID: "agent", AppID: "app", Name: "Agent", RuntimeKind: agentcore.RuntimeNativeSDK}); err != nil {
+		t.Fatal(err)
+	}
+	if err := memory.CreateRunWithMCP(context.Background(), &agentcore.AgentRun{ID: "run-missing", AppID: "app", AgentID: "agent", Status: agentcore.RunStatusRunning}, stored); err != nil {
+		t.Fatal(err)
+	}
+	registry, allowed, state, closeTools, err := PrepareRunTools(context.Background(), memory, tools.NewRegistry(), "app", "run-missing", cfg)
+	if err != nil {
+		t.Fatalf("missing authorized tool must not fail the run: %v", err)
+	}
+	defer closeTools()
+	if !allowed["mcp__cs_logs__search_logs"] || allowed["mcp__cs_logs__get_post_logs"] {
+		t.Fatalf("allowed = %#v", allowed)
+	}
+	if _, ok := registry.Definition("mcp__cs_logs__get_post_logs"); ok {
+		t.Fatal("missing tool was registered")
+	}
+	want := []MissingTool{{ServerID: "mcp-1", ServerName: "cs_logs", Tool: "get_post_logs"}}
+	if len(state.MissingTools) != 1 || state.MissingTools[0] != want[0] {
+		t.Fatalf("missing tools = %#v, want %#v", state.MissingTools, want)
+	}
+}

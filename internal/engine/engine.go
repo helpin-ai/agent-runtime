@@ -1651,6 +1651,7 @@ func (e *Engine) ExecuteRunOnce(ctx context.Context, appID, runID string) (*runt
 		return nil, err
 	}
 	defer closeRunMCP()
+	e.emitMissingMCPTools(ctx, run, runMCPAuth)
 	allowedTools := tools.AllowedSet(agent, run.Input.AllowedTools)
 	for name := range runMCPAllowed {
 		allowedTools[name] = true
@@ -2875,6 +2876,26 @@ func (e *Engine) emitRunEvent(ctx context.Context, run *agentcore.AgentRun, even
 		Type:      eventType,
 		Data:      withHostRunID(agentcore.WithTurnEventMetadata(run, eventType, data), run.HostRunID),
 	})
+}
+
+// emitMissingMCPTools tells the host app which authorized MCP tools a server no
+// longer exposes, so it can refresh its stale tool list.
+func (e *Engine) emitMissingMCPTools(ctx context.Context, run *agentcore.AgentRun, state *mcp.AuthenticationState) {
+	if state == nil || len(state.MissingTools) == 0 {
+		return
+	}
+	byServer := map[string]map[string]interface{}{}
+	servers := make([]map[string]interface{}, 0, len(state.MissingTools))
+	for _, missing := range state.MissingTools {
+		entry := byServer[missing.ServerID]
+		if entry == nil {
+			entry = map[string]interface{}{"server_id": missing.ServerID, "server_name": missing.ServerName, "tools": []string{}}
+			byServer[missing.ServerID] = entry
+			servers = append(servers, entry)
+		}
+		entry["tools"] = append(entry["tools"].([]string), missing.Tool)
+	}
+	e.emitRunEvent(ctx, run, "mcp.tools_unavailable", map[string]interface{}{"servers": servers})
 }
 
 func withHostRunID(data map[string]interface{}, hostRunID string) map[string]interface{} {
