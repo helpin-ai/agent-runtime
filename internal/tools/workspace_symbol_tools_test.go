@@ -243,16 +243,22 @@ func TestReadSymbolUnknownNameSuggestsAlternatives(t *testing.T) {
 	}
 }
 
-func TestReadSymbolUnsupportedExtensionIsActionable(t *testing.T) {
+func TestReadSymbolReturnsBoundedLiteralMatchesInUnsupportedFormats(t *testing.T) {
 	registry, callCtx := workspaceToolTestRegistry(t)
-	writeWorkspaceFixture(t, callCtx, "notes.md", "# Title\n")
-
-	_, err := execSymbolTool(t, registry, callCtx, "read_symbol", `{"path":"notes.md","symbol":"Title"}`)
-	if err == nil {
-		t.Fatal("expected an error for an unsupported extension")
-	}
-	if !strings.Contains(err.Error(), "list_symbols") {
-		t.Errorf("error should point at a working alternative, got: %v", err)
+	for _, path := range []string{"page.php", "script.gs", "component.vue"} {
+		t.Run(path, func(t *testing.T) {
+			line := strings.Repeat("x", 300) + "literal.name()"
+			writeWorkspaceFixture(t, callCtx, path, "literalXname()\n"+strings.Repeat(line+"\n", 12))
+			out, err := execSymbolTool(t, registry, callCtx, "read_symbol", fmt.Sprintf(`{"path":%q,"symbol":"literal.name"}`, path))
+			if err != nil || !strings.Contains(out, "Text matches") || !strings.Contains(out, "2 | ...literal.name()") ||
+				strings.Contains(out, "literalXname") || strings.Contains(out, "12 |") || !strings.Contains(out, "More matching lines") {
+				t.Fatalf("read_symbol = %q, %v", out, err)
+			}
+			out, err = execSymbolTool(t, registry, callCtx, "read_symbol", fmt.Sprintf(`{"path":%q,"symbol":"absent"}`, path))
+			if err != nil || !strings.Contains(out, "No matching lines") {
+				t.Fatalf("no matches = %q, %v", out, err)
+			}
+		})
 	}
 }
 
@@ -330,18 +336,22 @@ func TestListSymbolsReportsKindsAndRanges(t *testing.T) {
 	}
 }
 
-// A file type with no grammar linked in must keep working via the legacy scan
-// rather than losing the capability.
-func TestListSymbolsFallsBackForUngrammaredExtension(t *testing.T) {
+func TestListSymbolsReturnsBoundedExcerptForUnsupportedFormat(t *testing.T) {
 	registry, callCtx := workspaceToolTestRegistry(t)
-	writeWorkspaceFixture(t, callCtx, "notes.md", "# Title\n")
-
-	_, err := execSymbolTool(t, registry, callCtx, "list_symbols", `{"path":"notes.md"}`)
-	if err == nil {
-		t.Fatal("expected unsupported-file-type error for .md")
+	writeWorkspaceFixture(t, callCtx, "page.php", strings.Repeat("sample();\n", 20)+"outsideExcerpt();\n")
+	out, err := execSymbolTool(t, registry, callCtx, "list_symbols", `{"path":"page.php"}`)
+	if err != nil || !strings.Contains(out, "File excerpt") || !strings.Contains(out, "20 | sample();") ||
+		strings.Contains(out, "outsideExcerpt") || !strings.Contains(out, "21") {
+		t.Fatalf("list_symbols = %q, %v", out, err)
 	}
-	if !strings.Contains(err.Error(), "unsupported file type") {
-		t.Errorf("unexpected error text: %v", err)
+	writeWorkspaceFixture(t, callCtx, "binary.php", "nul\x00byte")
+	for tool, input := range map[string]string{
+		"list_symbols": `{"path":"binary.php"}`,
+		"read_symbol":  `{"path":"binary.php","symbol":"byte"}`,
+	} {
+		if _, err := execSymbolTool(t, registry, callCtx, tool, input); err == nil || !strings.Contains(err.Error(), "binary") {
+			t.Fatalf("%s binary error = %v", tool, err)
+		}
 	}
 }
 

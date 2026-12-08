@@ -8,7 +8,9 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/helpin-ai/agent-runtime/internal/symbols"
 )
@@ -96,7 +98,7 @@ func (p *workspaceToolPack) readWorkspaceSourceForSymbols(root, path string) ([]
 	return content, nil
 }
 
-func (p *workspaceToolPack) listSymbols(_ context.Context, callCtx CallContext, input json.RawMessage) (json.RawMessage, error) {
+func (p *workspaceToolPack) listSymbols(ctx context.Context, callCtx CallContext, input json.RawMessage) (json.RawMessage, error) {
 	var params struct {
 		workspaceRepoSelector
 		Path string `json:"path"`
@@ -111,25 +113,38 @@ func (p *workspaceToolPack) listSymbols(_ context.Context, callCtx CallContext, 
 	if err != nil {
 		return nil, err
 	}
-	content, err := p.readWorkspaceSourceForSymbols(root, params.Path)
-	if err != nil {
-		return nil, err
+	patterns := legacySymbolPatterns(params.Path)
+	supported := symbols.Supported(params.Path)
+	if supported || len(patterns) > 0 {
+		content, err := p.readWorkspaceSourceForSymbols(root, params.Path)
+		if err != nil {
+			return nil, err
+		}
+		if supported {
+			found, err := symbols.Extract(params.Path, content)
+			if err == nil {
+				return renderSymbolOutline(found, content), nil
+			}
+			if !errors.Is(err, symbols.ErrUnsupported) && !errors.Is(err, symbols.ErrTooLarge) {
+				return nil, err
+			}
+		}
+		if len(patterns) > 0 {
+			return legacyListSymbols(patterns, content), nil
+		}
 	}
 
-	if !symbols.Supported(params.Path) {
-		return legacyListSymbols(params.Path, content)
-	}
-	found, err := symbols.Extract(params.Path, content)
+	window, err := p.readTextFileWindow(ctx, callCtx, params.repoSelector(), params.Path, 1, 20, "list_symbols", workspaceReadContentBudget(callCtx))
 	if err != nil {
-		// A grammar problem must not take away a capability the legacy scan
-		// still provides for this extension.
-		if errors.Is(err, symbols.ErrUnsupported) || errors.Is(err, symbols.ErrTooLarge) {
-			return legacyListSymbols(params.Path, content)
-		}
 		return nil, err
 	}
+	p.recordFileReads(callCtx, window)
+	return workspaceToolText("No symbol outline is available for this format. File excerpt:\n" + formatReadFileWindow(window)), nil
+}
+
+func renderSymbolOutline(found []symbols.Symbol, content []byte) json.RawMessage {
 	if len(found) == 0 {
-		return workspaceToolText("No symbols found."), nil
+		return workspaceToolText("No symbols found.")
 	}
 
 	lines := splitSourceLines(content)
@@ -148,7 +163,7 @@ func (p *workspaceToolPack) listSymbols(_ context.Context, callCtx CallContext, 
 			maxListedSymbols, len(found),
 		))
 	}
-	return workspaceToolText(strings.Join(rendered, "\n")), nil
+	return workspaceToolText(strings.Join(rendered, "\n"))
 }
 
 // formatSymbolOutlineEntry keeps the legacy "%4d | <source line>" shape so
@@ -168,28 +183,17 @@ func formatSymbolOutlineEntry(sym symbols.Symbol, lines []string) string {
 	return fmt.Sprintf("%s  [%s %s]", entry, sym.Kind, sym.Name)
 }
 
-// legacyListSymbols is the original line-oriented scan, preserved verbatim in
-// behaviour for file types with no grammar linked in.
-func legacyListSymbols(path string, content []byte) (json.RawMessage, error) {
+func legacySymbolPatterns(path string) []*regexp.Regexp {
 	ext := strings.ToLower(filepath.Ext(path))
-	var patterns []*regexp.Regexp
 	for _, sp := range workspaceSymbolPatterns {
-		for _, candidate := range sp.exts {
-			if candidate == ext {
-				patterns = sp.patterns
-				break
-			}
-		}
-		if patterns != nil {
-			break
+		if slices.Contains(sp.exts, ext) {
+			return sp.patterns
 		}
 	}
-	if patterns == nil {
-		return nil, fmt.Errorf(
-			"unsupported file type: %s (supported: %s)",
-			ext, strings.Join(supportedSymbolExtensions(), ", "),
-		)
-	}
+	return nil
+}
+
+func legacyListSymbols(patterns []*regexp.Regexp, content []byte) json.RawMessage {
 	var out []string
 	for index, line := range splitSourceLines(content) {
 		for _, pattern := range patterns {
@@ -200,9 +204,9 @@ func legacyListSymbols(path string, content []byte) (json.RawMessage, error) {
 		}
 	}
 	if len(out) == 0 {
-		return workspaceToolText("No symbols found."), nil
+		return workspaceToolText("No symbols found.")
 	}
-	return workspaceToolText(strings.Join(out, "\n")), nil
+	return workspaceToolText(strings.Join(out, "\n"))
 }
 
 func (p *workspaceToolPack) readSymbol(ctx context.Context, callCtx CallContext, input json.RawMessage) (json.RawMessage, error) {
@@ -253,16 +257,12 @@ func (p *workspaceToolPack) readSymbol(ctx context.Context, callCtx CallContext,
 		}
 		params.Path = hits[0].RelPath
 	}
-	if !symbols.Supported(params.Path) {
-		return nil, fmt.Errorf(
-			"read_symbol does not support %s files (supported: %s); use list_symbols or repository_search then read_files",
-			strings.ToLower(filepath.Ext(params.Path)),
-			strings.Join(supportedSymbolExtensions(), ", "),
-		)
-	}
 	content, err := p.readWorkspaceSourceForSymbols(root, params.Path)
 	if err != nil {
 		return nil, err
+	}
+	if !symbols.Supported(params.Path) {
+		return symbolTextMatches(ctx, params.Path, symbolName, content)
 	}
 	found, err := symbols.Extract(params.Path, content)
 	if err != nil {
@@ -312,6 +312,39 @@ func (p *workspaceToolPack) readSymbol(ctx context.Context, callCtx CallContext,
 		target.Kind, target.Name, displayReadPath(params.Path, maxReadDisplayedPathRunes), target.Line, target.EndLine))
 	out.WriteString(formatReadFileWindow(window))
 	return workspaceToolText(strings.TrimSpace(out.String())), nil
+}
+
+// A literal hit can be either a declaration or a use. Give its line number
+// without recording a declaration span or adding unseen lines to the read ledger.
+func symbolTextMatches(ctx context.Context, path, name string, content []byte) (json.RawMessage, error) {
+	header := fmt.Sprintf("Text matches for %s in %s (literal, case-sensitive).",
+		displayReadPath(name, maxSymbolSignatureRunes), displayReadPath(path, maxReadDisplayedPathRunes))
+	var matches []string
+	lineNumber := 0
+	for line := range strings.SplitSeq(string(content), "\n") {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		lineNumber++
+		offset := strings.Index(line, name)
+		if offset < 0 {
+			continue
+		}
+		if len(matches) == maxSymbolMatchesReported {
+			matches = append(matches, "More matching lines exist. Use repository_search to narrow the results.")
+			break
+		}
+		// In a minified file the match may be far beyond the initial preview.
+		preview := strings.TrimRight(line, "\r")
+		if offset > 0 && utf8.RuneCountInString(line[:offset+len(name)]) > maxSymbolSignatureRunes-3 {
+			preview = "..." + preview[offset:]
+		}
+		matches = append(matches, fmt.Sprintf("%4d | %s", lineNumber, truncateReadRunes(preview, maxSymbolSignatureRunes)))
+	}
+	if len(matches) == 0 {
+		matches = append(matches, "No matching lines.")
+	}
+	return workspaceToolText(header + "\n" + strings.Join(matches, "\n")), nil
 }
 
 // symbolNotFoundError names near misses so the model can retry without another
@@ -396,10 +429,6 @@ func expandToLeadingComments(lines []string, path string, declLine int) int {
 func splitSourceLines(content []byte) []string {
 	text := strings.ReplaceAll(string(content), "\r\n", "\n")
 	return strings.Split(text, "\n")
-}
-
-func supportedSymbolExtensions() []string {
-	return symbols.SupportedExtensions()
 }
 
 func dedupeSymbolNames(in []string) []string {
