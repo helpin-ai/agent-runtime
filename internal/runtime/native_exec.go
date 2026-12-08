@@ -205,6 +205,7 @@ func executeNativeModel(ctx context.Context, execCtx *ExecutionContext, cfg Nati
 	progress := result
 	ctx = context.WithValue(ctx, typeSafeReviewKey{}, cfg.Reviewer)
 	ctx = context.WithValue(ctx, nativeCallRecorderKey{}, &nativeCallRecorder{recorder: recorder, result: result})
+	ctx = mcp.WithArgumentRetryGuard(ctx)
 	defer func() {
 		if execErr != nil {
 			result = progress
