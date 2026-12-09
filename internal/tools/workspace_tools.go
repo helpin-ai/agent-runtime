@@ -21,6 +21,7 @@ import (
 )
 
 const (
+	maxSearchContextLines      = 5
 	defaultReadFileLimitLines  = 120
 	maxReadFileLimitLines      = 240
 	defaultReadFilesLimitLines = 60
@@ -45,6 +46,7 @@ func RegisterWorkspaceTools(r *Registry) {
 		{workspaceToolDefinition("read_files", "Read bounded numbered excerpts from one to four known files in one call. Files share a content budget (normally 2,100 characters; 8,192 with native context management), so limit_lines is only a ceiling. When has_more is true, continue exactly from next_start_line; do not restart the range or increase limit_lines. Prefer repository_search or list_symbols before reading when you do not know the exact files or declarations.", false, map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
+				"repository": map[string]interface{}{"type": "string", "description": "Optional shared repository for all files. For different repositories, omit this and set repository on each file."},
 				"files": map[string]interface{}{
 					"type":        "array",
 					"description": "Files to read. Max 4 files per call.",
@@ -147,16 +149,17 @@ func RegisterWorkspaceTools(r *Registry) {
 				"glob":             map[string]interface{}{"type": "string", "description": "Optional file glob such as **/*.go. Without query, lists matching paths."},
 				"path":             map[string]interface{}{"type": "string", "description": "Optional subdirectory to search within."},
 				"repository":       map[string]interface{}{"type": "string", "description": "Optional repository alias/full name/id when multiple repositories are checked out."},
-				"file_type":        map[string]interface{}{"type": "string", "description": "Optional ripgrep file type such as go, ts, py, rust, or java."},
+				"file_type":        map[string]interface{}{"type": "string", "description": "Optional ripgrep file type such as go, ts, py, rust, java, or vue."},
 				"match_mode":       map[string]interface{}{"type": "string", "enum": []string{"regex", "literal"}, "description": "Content match mode. Defaults to regex."},
 				"case_insensitive": map[string]interface{}{"type": "boolean", "description": "Use case-insensitive content matching."},
-				"context_lines":    map[string]interface{}{"type": "integer", "minimum": 0, "maximum": 5, "description": "Context lines around content matches, 0-5."},
+				"context_lines":    map[string]interface{}{"type": "integer", "minimum": 0, "description": "Context lines around content matches. Requests above 5 use 5."},
+				"limit":            map[string]interface{}{"type": "integer", "minimum": 1, "maximum": 200, "description": "Alias for max_results. Supply one result limit."},
 				"max_results":      map[string]interface{}{"type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum result lines or paths. Defaults to 50."},
 			},
 			"required":             []string{},
 			"additionalProperties": false,
 		}), pack.repositorySearch},
-		{workspaceToolDefinition("list_symbols", "Outline a source file: every function, method, type, and class declaration with its name, kind, and exact start-end line range. Use this to find a declaration, then read_symbol to read it.", false, map[string]interface{}{
+		{workspaceToolDefinition("list_symbols", "Outline a source file: every function, method, type, and class declaration with its name, kind, and exact start-end line range. Use this to find a declaration, then read_symbol to read it. Other text formats return a numbered file excerpt.", false, map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
 				"path":       map[string]interface{}{"type": "string", "description": "File path relative to the workspace root"},
@@ -165,7 +168,7 @@ func RegisterWorkspaceTools(r *Registry) {
 			"required":             []string{"path"},
 			"additionalProperties": false,
 		}), pack.listSymbols},
-		{workspaceToolDefinition("read_symbol", "Locate and read a named declaration. Omit path to search the repository: a unique match is read immediately and ambiguous matches return exact candidate paths and ranges. Supports .go, .ts, .tsx, .js, .jsx, .mjs, .cjs, .py, .pyi, .rs, .java.", false, map[string]interface{}{
+		{workspaceToolDefinition("read_symbol", "Locate and read a named declaration. Omit path to search the repository: a unique match is read immediately and ambiguous matches return exact candidate paths and ranges. An explicit path in another text format returns numbered literal text matches. Supports .go, .ts, .tsx, .js, .jsx, .mjs, .cjs, .py, .pyi, .rs, .java.", false, map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
 				"path":              map[string]interface{}{"type": "string", "description": "Optional file path relative to the workspace root. Omit to locate the declaration."},
@@ -303,6 +306,7 @@ func (p *workspaceToolPack) readFile(ctx context.Context, callCtx CallContext, i
 
 func (p *workspaceToolPack) readFiles(ctx context.Context, callCtx CallContext, input json.RawMessage) (json.RawMessage, error) {
 	var params struct {
+		workspaceRepoSelector
 		Files []struct {
 			workspaceRepoSelector
 			Path       string `json:"path"`
@@ -322,6 +326,15 @@ func (p *workspaceToolPack) readFiles(ctx context.Context, callCtx CallContext, 
 	totalLines := 0
 	contentBudget := workspaceReadContentBudget(callCtx) / len(params.Files)
 	windows := make([]*readFileWindow, 0, len(params.Files))
+	sharedRepo := params.repoSelector()
+	var sharedRoot string
+	if sharedRepo != "" {
+		var err error
+		sharedRoot, err = requireWorkspaceRootForRepository(callCtx, "read_files", sharedRepo)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for _, file := range params.Files {
 		if err := contextReadError(ctx); err != nil {
 			return nil, err
@@ -350,7 +363,19 @@ func (p *workspaceToolPack) readFiles(ctx context.Context, callCtx CallContext, 
 		if totalLines > maxReadFilesTotalLines {
 			return nil, fmt.Errorf("requested too many total lines across files: max %d", maxReadFilesTotalLines)
 		}
-		window, err := p.readTextFileWindow(ctx, callCtx, file.repoSelector(), file.Path, startLine, limitLines, "read_files", contentBudget)
+		repo := file.repoSelector()
+		if repo == "" {
+			repo = sharedRepo
+		} else if sharedRepo != "" && repo != sharedRepo {
+			fileRoot, err := requireWorkspaceRootForRepository(callCtx, "read_files", repo)
+			if err != nil {
+				return nil, err
+			}
+			if fileRoot != sharedRoot {
+				return nil, fmt.Errorf(`conflicting repository values for %q. For multiple checkouts omit the top-level repository and use {"files":[{"path":"README.md","repository":%q}]}`, file.Path, repo)
+			}
+		}
+		window, err := p.readTextFileWindow(ctx, callCtx, repo, file.Path, startLine, limitLines, "read_files", contentBudget)
 		if err != nil {
 			return nil, err
 		}
@@ -536,7 +561,7 @@ func (p *workspaceToolPack) listDirectory(_ context.Context, callCtx CallContext
 	}
 	dirPath := root
 	if params.Path != "" {
-		dirPath, err = safeWorkspacePath(root, params.Path)
+		dirPath, err = existingRepositoryPath(root, params.Path, true)
 		if err != nil {
 			return nil, err
 		}
@@ -845,18 +870,21 @@ func (p *workspaceToolPack) grep(_ context.Context, callCtx CallContext, input j
 	return workspaceToolText(strings.Join(results, "\n")), nil
 }
 
+type repositorySearchInput struct {
+	workspaceRepoSelector
+	Query           string `json:"query"`
+	Glob            string `json:"glob"`
+	Path            string `json:"path"`
+	FileType        string `json:"file_type"`
+	MatchMode       string `json:"match_mode"`
+	CaseInsensitive bool   `json:"case_insensitive"`
+	ContextLines    int    `json:"context_lines"`
+	Limit           *int   `json:"limit"`
+	MaxResults      *int   `json:"max_results"`
+}
+
 func (p *workspaceToolPack) repositorySearch(ctx context.Context, callCtx CallContext, input json.RawMessage) (json.RawMessage, error) {
-	var params struct {
-		workspaceRepoSelector
-		Query           string `json:"query"`
-		Glob            string `json:"glob"`
-		Path            string `json:"path"`
-		FileType        string `json:"file_type"`
-		MatchMode       string `json:"match_mode"`
-		CaseInsensitive bool   `json:"case_insensitive"`
-		ContextLines    int    `json:"context_lines"`
-		MaxResults      int    `json:"max_results"`
-	}
+	var params repositorySearchInput
 	if err := decodeStrictWorkspaceInput(input, &params); err != nil {
 		return nil, err
 	}
@@ -871,28 +899,42 @@ func (p *workspaceToolPack) repositorySearch(ctx context.Context, callCtx CallCo
 	if params.MatchMode != "regex" && params.MatchMode != "literal" {
 		return nil, fmt.Errorf("match_mode must be regex or literal")
 	}
-	if params.ContextLines < 0 || params.ContextLines > 5 {
-		return nil, fmt.Errorf("context_lines must be between 0 and 5")
+	if params.ContextLines < 0 {
+		return nil, fmt.Errorf("context_lines must be nonnegative")
 	}
-	if params.MaxResults == 0 {
-		params.MaxResults = 50
+	contextLines := min(params.ContextLines, maxSearchContextLines)
+	if params.Limit != nil && params.MaxResults != nil && *params.Limit != *params.MaxResults {
+		return nil, fmt.Errorf(`limit and max_results disagree. Supply one limit, for example {"query":"handler","max_results":20}`)
 	}
-	if params.MaxResults < 1 || params.MaxResults > 200 {
+	maxResults := 50
+	if params.MaxResults != nil {
+		maxResults = *params.MaxResults
+	} else if params.Limit != nil {
+		maxResults = *params.Limit
+	}
+	if maxResults == 0 {
+		maxResults = 50
+	}
+	if maxResults < 1 || maxResults > 200 {
 		return nil, fmt.Errorf("max_results must be between 1 and 200")
 	}
 	root, err := requireWorkspaceRootForRepository(callCtx, "repository_search", params.repoSelector())
 	if err != nil {
 		return nil, err
 	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
 	searchRoot := root
 	if strings.TrimSpace(params.Path) != "" {
-		searchRoot, err = safeWorkspacePath(root, params.Path)
+		searchRoot, err = existingRepositoryPath(root, params.Path, false)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if params.Query == "" {
-		return repositoryPathSearch(root, searchRoot, params.Glob, params.MaxResults)
+		return repositoryPathSearch(root, searchRoot, params.Glob, params.FileType, maxResults)
 	}
 	if rgPath, lookupErr := exec.LookPath("rg"); lookupErr == nil {
 		args := []string{"--no-heading", "--line-number", "--color", "never", "--max-columns", "500", "--max-columns-preview",
@@ -900,11 +942,14 @@ func (p *workspaceToolPack) repositorySearch(ctx context.Context, callCtx CallCo
 		if params.Glob != "" {
 			args = append(args, "--glob", params.Glob)
 		}
+		if params.FileType == "vue" {
+			args = append(args, "--type-add", "vue:*.vue", "--with-filename", "--null", "--no-context-separator")
+		}
 		if params.FileType != "" {
 			args = append(args, "--type", params.FileType)
 		}
-		if params.ContextLines > 0 {
-			args = append(args, "-C", strconv.Itoa(params.ContextLines))
+		if contextLines > 0 {
+			args = append(args, "-C", strconv.Itoa(contextLines))
 		}
 		if params.CaseInsensitive {
 			args = append(args, "-i")
@@ -918,7 +963,7 @@ func (p *workspaceToolPack) repositorySearch(ctx context.Context, callCtx CallCo
 		out, runErr := exec.CommandContext(timeout, rgPath, args...).CombinedOutput()
 		if runErr != nil {
 			if exitErr, ok := runErr.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
-				return repositorySearchResult("content", nil, false), nil
+				return repositorySearchResult("content", nil, false, params.ContextLines), nil
 			}
 			if timeout.Err() == context.DeadlineExceeded {
 				return nil, fmt.Errorf("repository_search timed out after 30s")
@@ -929,21 +974,51 @@ func (p *workspaceToolPack) repositorySearch(ctx context.Context, callCtx CallCo
 			}
 			return nil, fmt.Errorf("repository_search failed: %w", runErr)
 		}
+		if params.FileType == "vue" {
+			lines, truncated := vueSearchLines(root, out, maxResults)
+			return repositorySearchResult("content", lines, truncated, params.ContextLines), nil
+		}
 		textOutput := strings.ReplaceAll(string(out), root+string(os.PathSeparator), "")
 		lines := strings.Split(strings.TrimRight(textOutput, "\n"), "\n")
 		if len(lines) == 1 && lines[0] == "" {
 			lines = nil
 		}
-		truncated := len(lines) > params.MaxResults
+		truncated := len(lines) > maxResults
 		if truncated {
-			lines = lines[:params.MaxResults]
+			lines = lines[:maxResults]
 		}
-		return repositorySearchResult("content", lines, truncated), nil
+		return repositorySearchResult("content", lines, truncated, params.ContextLines), nil
 	}
-	return repositoryContentSearch(root, searchRoot, params.Query, params.Glob, params.MatchMode, params.CaseInsensitive, params.ContextLines, params.MaxResults)
+	return repositoryContentSearch(ctx, root, searchRoot, params, maxResults)
 }
 
-func repositoryPathSearch(root, searchRoot, glob string, limit int) (json.RawMessage, error) {
+// A positive rg --glob or an explicitly named file can override --type.
+// Check the NUL-delimited filename before returning a matching or context line.
+func vueSearchLines(root string, output []byte, limit int) ([]string, bool) {
+	var lines []string
+	for len(output) > 0 {
+		path, rest, ok := bytes.Cut(output, []byte{0})
+		if !ok {
+			break
+		}
+		line, remaining, _ := bytes.Cut(rest, []byte{'\n'})
+		output = remaining
+		if filepath.Ext(string(path)) != ".vue" {
+			continue
+		}
+		if len(lines) == limit {
+			return lines, true
+		}
+		separator := ":"
+		if n := bytes.IndexAny(line, ":-"); n >= 0 && line[n] == '-' {
+			separator = "-"
+		}
+		lines = append(lines, workspaceRelativePath(root, string(path))+separator+string(line))
+	}
+	return lines, false
+}
+
+func repositoryPathSearch(root, searchRoot, glob, fileType string, limit int) (json.RawMessage, error) {
 	var matches []string
 	truncated := false
 	err := filepath.WalkDir(searchRoot, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -957,7 +1032,7 @@ func repositoryPathSearch(root, searchRoot, glob string, limit int) (json.RawMes
 			return nil
 		}
 		rel := workspaceRelativePath(root, path)
-		if !repositoryGlobMatches(glob, rel) {
+		if (fileType == "vue" && filepath.Ext(rel) != ".vue") || !repositoryGlobMatches(glob, rel) {
 			return nil
 		}
 		matches = append(matches, rel)
@@ -971,15 +1046,16 @@ func repositoryPathSearch(root, searchRoot, glob string, limit int) (json.RawMes
 		return nil, fmt.Errorf("repository_search failed: %w", err)
 	}
 	sort.Strings(matches)
-	return repositorySearchResult("paths", matches, truncated), nil
+	return repositorySearchResult("paths", matches, truncated, 0), nil
 }
 
-func repositoryContentSearch(root, searchRoot, query, glob, mode string, insensitive bool, contextLines, limit int) (json.RawMessage, error) {
-	pattern := query
-	if mode == "literal" {
+func repositoryContentSearch(ctx context.Context, root, searchRoot string, params repositorySearchInput, limit int) (json.RawMessage, error) {
+	contextLines := min(params.ContextLines, maxSearchContextLines)
+	pattern := params.Query
+	if params.MatchMode == "literal" {
 		pattern = regexp.QuoteMeta(pattern)
 	}
-	if insensitive {
+	if params.CaseInsensitive {
 		pattern = "(?i)" + pattern
 	}
 	re, err := regexp.Compile(pattern)
@@ -989,6 +1065,9 @@ func repositoryContentSearch(root, searchRoot, query, glob, mode string, insensi
 	var results []string
 	truncated := false
 	err = filepath.WalkDir(searchRoot, func(path string, entry fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return nil
 		}
@@ -999,11 +1078,11 @@ func repositoryContentSearch(root, searchRoot, query, glob, mode string, insensi
 			return nil
 		}
 		rel := workspaceRelativePath(root, path)
-		if glob != "" && !repositoryGlobMatches(glob, rel) {
+		if (params.FileType == "vue" && filepath.Ext(rel) != ".vue") || !repositoryGlobMatches(params.Glob, rel) {
 			return nil
 		}
 		info, infoErr := entry.Info()
-		if infoErr != nil || info.Size() > 2*1024*1024 {
+		if infoErr != nil || !info.Mode().IsRegular() || info.Size() > 2*1024*1024 {
 			return nil
 		}
 		data, readErr := os.ReadFile(path)
@@ -1035,28 +1114,41 @@ func repositoryContentSearch(root, searchRoot, query, glob, mode string, insensi
 	if err != nil {
 		return nil, fmt.Errorf("repository_search failed: %w", err)
 	}
-	return repositorySearchResult("content", results, truncated), nil
+	return repositorySearchResult("content", results, truncated, params.ContextLines), nil
 }
 
 func repositoryGlobMatches(glob, rel string) bool {
-	glob = filepath.ToSlash(strings.TrimSpace(glob))
-	rel = filepath.ToSlash(rel)
+	pattern, exclude := strings.CutPrefix(filepath.ToSlash(strings.TrimSpace(glob)), "!")
+	return matchRepositoryGlob(pattern, filepath.ToSlash(rel)) != exclude
+}
+
+func matchRepositoryGlob(glob, rel string) bool {
 	if glob == "" || glob == "**/*" || glob == "*" {
 		return true
+	}
+	if !strings.Contains(glob, "/") {
+		matched, _ := filepath.Match(glob, filepath.Base(rel))
+		return matched
 	}
 	quoted := regexp.QuoteMeta(glob)
 	quoted = strings.ReplaceAll(quoted, `\*\*`, "__DOUBLE_STAR__")
 	quoted = strings.ReplaceAll(quoted, `\*`, `[^/]*`)
 	quoted = strings.ReplaceAll(quoted, `\?`, `[^/]`)
+	quoted = strings.ReplaceAll(quoted, "__DOUBLE_STAR__/", `(?:.*/)?`)
 	quoted = strings.ReplaceAll(quoted, "__DOUBLE_STAR__", `.*`)
 	re, err := regexp.Compile("^" + quoted + "$")
 	return err == nil && re.MatchString(rel)
 }
 
-func repositorySearchResult(kind string, matches []string, truncated bool) json.RawMessage {
-	payload, _ := json.Marshal(map[string]interface{}{
+func repositorySearchResult(kind string, matches []string, truncated bool, requestedContext int) json.RawMessage {
+	result := map[string]interface{}{
 		"kind": kind, "count": len(matches), "matches": matches, "truncated": truncated,
-	})
+	}
+	if requestedContext > maxSearchContextLines {
+		result["requested_context_lines"] = requestedContext
+		result["applied_context_lines"] = maxSearchContextLines
+	}
+	payload, _ := json.Marshal(result)
 	return payload
 }
 
@@ -1077,10 +1169,11 @@ func requireWorkspaceRootForRepository(callCtx CallContext, toolName, repoSelect
 		return "", fmt.Errorf("%s requires a workspace lease with a root path for this run", toolName)
 	}
 	rootPath := strings.TrimSpace(callCtx.Run.WorkspaceLease.RootPath)
-	if selector := normalizeRepositorySelector(repoSelector); selector != "" {
+	if strings.TrimSpace(repoSelector) != "" {
+		selector := normalizeRepositorySelector(repoSelector)
 		selectedRoot, ok := repositoryRootForSelector(callCtx.Run.WorkspaceLease, selector)
 		if !ok {
-			return "", fmt.Errorf("%s repository %q is not checked out for this run", toolName, strings.TrimSpace(repoSelector))
+			return "", fmt.Errorf("%s repository %q is not checked out for this run. %s", toolName, strings.TrimSpace(repoSelector), repositorySelectorHint(callCtx.Run.WorkspaceLease))
 		}
 		rootPath = selectedRoot
 	}
@@ -1105,7 +1198,7 @@ func normalizeRepositorySelector(value string) string {
 }
 
 func repositoryRootForSelector(lease *agentcore.WorkspaceLease, selector string) (string, bool) {
-	if lease == nil {
+	if lease == nil || selector == "" {
 		return "", false
 	}
 	if repositoryLeaseMatchesSelector(lease, selector) {

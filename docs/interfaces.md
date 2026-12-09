@@ -733,6 +733,19 @@ creation remains a host integration. `write_file`, `edit_file`, `apply_patch`,
 `Definition.Mutating` so native and MCP paths route through the same approval
 gate when the agent approval mode requires it.
 
+`repository_search` accepts up to five context lines on each side of a match.
+Larger requests return results with `requested_context_lines` and
+`applied_context_lines`. Use `max_results` or its alias `limit` to cap the result
+count. Conflicting limits return an error. Use `file_type: "vue"` to restrict
+searches to Vue files, including on hosts with older ripgrep versions.
+For a missing search or directory path, the runtime reports the nearest existing
+directory and up to three nearby entries in the selected checkout. An unknown
+repository selector returns the available checkout names.
+
+Set `read_files.repository` to read every file from one checkout. For a batch
+spanning checkouts, omit the shared selector and set `files[].repository` on
+each entry. Conflicting shared and per-file checkouts return an error.
+
 Workspace file reads stream regular files and return numbered, 1-indexed lines
 under line, total-output, and per-line ceilings. A `read_files` call shares an
 approximately 2,100-character content budget across its one to four requested
@@ -761,9 +774,11 @@ also returns the comment block immediately above the declaration; set
 `include_docstring` to `false` to omit it. Supported extensions are `.go`,
 `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`, `.pyi`, `.rs`, and `.java`;
 grammars are selected by the `GRAMMAR_TAGS` build argument in the Dockerfile.
-File types without a linked grammar fall back to the previous line-oriented
-outline in `list_symbols` and are refused by `read_symbol` with a pointer to
-`list_symbols`. Declarations local to a function body are excluded from the
+For other text formats, `list_symbols` uses its line-oriented outline where
+available or returns a numbered excerpt of up to 20 lines. With an explicit
+path, `read_symbol` searches text files up to the 2 MiB symbol-read limit and
+returns up to ten numbered lines containing the literal name. The result labels
+these as text matches. Use `read_files` to inspect a matching range. Declarations local to a function body are excluded from the
 outline, matching the previous behaviour of the column-anchored scan.
 
 `read_symbol` and `trace_symbol` answer cross-file questions
