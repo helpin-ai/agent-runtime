@@ -1665,7 +1665,10 @@ func TestOpenRouterExtraFieldsUsesAgentQuantizationPreferences(t *testing.T) {
 		}
 	}`)}}
 
-	got := openRouterExtraFields(execCtx)
+	got, err := openRouterExtraFields(execCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	provider, ok := got["provider"].(map[string]any)
 	if !ok {
 		t.Fatalf("provider extra field = %#v", got["provider"])

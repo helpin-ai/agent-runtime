@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	sdk "github.com/helpin-ai/agent-runtime-go"
+	"github.com/helpin-ai/agent-runtime/internal/agentcore"
 	"github.com/helpin-ai/agent-runtime/internal/tools"
 )
 
@@ -23,6 +25,14 @@ func TestNativeSummaryProviderWireContract(t *testing.T) {
 					return
 				}
 				requests = append(requests, body)
+				if body["stream"] == true {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte(`event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","model":"test","output":[],"usage":{"input_tokens":31,"output_tokens":7,"total_tokens":38}}}
+
+`))
+					return
+				}
 				w.Header().Set("Content-Type", "application/json")
 				if provider == "anthropic" {
 					_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"test","content":[{"type":"text","text":"summary"}],"stop_reason":"end_turn","usage":{"input_tokens":31,"output_tokens":7}}`))
@@ -34,6 +44,12 @@ func TestNativeSummaryProviderWireContract(t *testing.T) {
 			x := contextTestExec(t)
 			x.Agent.Provider = provider
 			x.Agent.Model = "test"
+			if provider == "openrouter" {
+				x.Run.Input.Model = &sdk.RunModel{Provider: "openrouter", Model: "test/model:nitro", Controls: &sdk.ModelControls{
+					OpenRouter: &sdk.OpenRouterModelControls{Provider: &sdk.OpenRouterProviderPreferences{Quantizations: []string{"fp8"}}},
+				}}
+				x.Run.Input.Metadata = map[string]any{agentcore.OpenRouterMaxPriceKey: map[string]any{"prompt": 0.5, "completion": 2.0}}
+			}
 			factory := EinoProviderFactory{AnthropicAPIKey: "test", OpenAIAPIKey: "test", OpenRouterAPIKey: "test", AnthropicBaseURL: server.URL, OpenAIBaseURL: server.URL, OpenRouterBaseURL: server.URL}
 			definitions := []tools.Definition{{Name: "write_probe", Description: "write", Mutating: true, InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}}}
 			model, err := factory.ResolveNativeModel(context.Background(), x, definitions)
@@ -63,6 +79,24 @@ func TestNativeSummaryProviderWireContract(t *testing.T) {
 			}
 			if len(requests) != 2 {
 				t.Fatal("missing normal request")
+			}
+			if provider == "openrouter" {
+				stream, err := model.(NativeStreamingModel).Stream(context.Background(), NativeModelRequest{Messages: []NativeMessage{{Role: "user", Content: "stream"}}, Tools: definitions})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stream.Close()
+				if len(requests) != 3 || requests[2]["stream"] != true {
+					t.Fatal("missing OpenRouter streaming request")
+				}
+				for _, request := range requests {
+					options, _ := request["provider"].(map[string]any)
+					price, _ := options["max_price"].(map[string]any)
+					quants, _ := options["quantizations"].([]any)
+					if request["model"] != "test/model:nitro" || price["prompt"] != 0.5 || price["completion"] != 2.0 || len(quants) != 1 || quants[0] != "fp8" {
+						t.Fatalf("OpenRouter request lost routing constraints: %v", request)
+					}
+				}
 			}
 			wireTools, _ := requests[1]["tools"].([]any)
 			if len(wireTools) != 1 {

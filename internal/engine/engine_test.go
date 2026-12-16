@@ -24,6 +24,38 @@ import (
 	"github.com/helpin-ai/agent-runtime/internal/workspace"
 )
 
+func TestStartRunValidatesOpenRouterPriceLimits(t *testing.T) {
+	ctx := context.Background()
+	mem := store.NewMemory()
+	agent := testAgent("app-a")
+	agent.Provider = "openrouter"
+	if err := mem.CreateAgent(ctx, &agent); err != nil {
+		t.Fatal(err)
+	}
+	eng := testEngine(mem, host.NewStaticContextProvider())
+	req := StartRunRequest{AppID: agent.AppID, AgentID: agent.ID, Target: agentcore.TargetRef{Type: "ticket", ID: "T-1"}}
+	for _, invalid := range []any{
+		nil, "invalid", map[string]any{"prompt": 1},
+		map[string]any{"prompt": -1, "completion": 1}, map[string]any{"prompt": 1, "completion": nil},
+		map[string]any{"prompt": "1", "completion": 2}, map[string]any{"prompt": 1, "completion": 1, "extra": 2},
+	} {
+		req.Metadata = map[string]any{agentcore.OpenRouterMaxPriceKey: invalid}
+		if _, err := eng.StartRun(ctx, req); err == nil || !strings.Contains(err.Error(), agentcore.OpenRouterMaxPriceKey) {
+			t.Fatalf("accepted invalid OpenRouter limit %v or unexpected error: %v", invalid, err)
+		}
+	}
+	other := testAgent("app-a")
+	other.ID, other.Provider = "other", "openai"
+	if err := mem.CreateAgent(ctx, &other); err != nil {
+		t.Fatal(err)
+	}
+	req.AgentID = other.ID
+	req.Metadata = map[string]any{agentcore.OpenRouterMaxPriceKey: map[string]float64{"prompt": 0.5, "completion": 2}}
+	if _, err := eng.StartRun(ctx, req); err == nil || !strings.Contains(err.Error(), agentcore.OpenRouterMaxPriceKey) {
+		t.Fatalf("non-OpenRouter limit: %v", err)
+	}
+}
+
 func TestStartRunCompletesLightweightNativeRun(t *testing.T) {
 	t.Setenv("AGENT_RUNTIME_ALLOW_DETERMINISTIC_FALLBACK", "true")
 	ctx := context.Background()
