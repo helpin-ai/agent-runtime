@@ -102,6 +102,10 @@ func (s *Service) handleSpawn(ctx context.Context, call tools.CallContext, raw j
 		AgentID: parent.AgentID, Target: parent.Target, Model: parent.Input.Model, ExternalActorID: parent.ExternalActorID,
 		Metadata: map[string]interface{}{"parent_run_id": parent.ID},
 	}
+	// A child uses its parent's model and must respect its price ceiling.
+	if price, ok := parent.Input.Metadata[agentcore.OpenRouterMaxPriceKey]; ok {
+		worker.Metadata[agentcore.OpenRouterMaxPriceKey] = price
+	}
 	// Children get exactly the parent's effective tools, never more. An
 	// empty list would mean all of the agent's tools, so a parent left with
 	// no tools besides delegation passes a delegation tool instead: the

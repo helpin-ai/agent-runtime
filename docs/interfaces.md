@@ -199,6 +199,14 @@ Responses models via Eino:
   `{"openrouter":{"provider":{"quantizations":["fp8","fp16","bf16","fp32"]}}}`.
   The native SDK adapter forwards this as OpenRouter's top-level `provider`
   request field.
+- When the OpenRouter provider advertises `openrouter_max_price` in its
+  controls, a host can set `metadata.openrouter_max_price` on a native
+  OpenRouter run. Supply both `prompt` and `completion` as nonnegative
+  numbers in USD per million tokens, for example
+  `{"prompt":0.5,"completion":2}`. The runtime sends this as
+  `provider.max_price` alongside any quantization preferences. These limits
+  persist across resumed turns and delegated subtasks, including when a run
+  explicitly clears model controls. Invalid or incomplete limits fail admission.
 - `AGENT_RUNTIME_NATIVE_PROVIDER` defaults to `anthropic`.
 - `AGENT_RUNTIME_NATIVE_MODEL` defaults by provider: `claude-opus-4-8` for
   Anthropic, `gpt-5.6-terra` for OpenAI, and `openai/gpt-5.6-terra` for

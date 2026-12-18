@@ -3,7 +3,6 @@ package runtime
 import (
 	"context"
 	"fmt"
-	"github.com/openai/openai-go/v3/responses"
 	"net/http"
 	"os"
 	"strings"
@@ -11,7 +10,11 @@ import (
 	agenticopenai "github.com/cloudwego/eino-ext/components/model/agenticopenai"
 	einoclaude "github.com/cloudwego/eino-ext/components/model/claude"
 	einoopenai "github.com/cloudwego/eino-ext/components/model/openai"
+	einomodel "github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
+	"github.com/openai/openai-go/v3/responses"
 
+	"github.com/helpin-ai/agent-runtime/internal/agentcore"
 	"github.com/helpin-ai/agent-runtime/internal/tools"
 )
 
@@ -63,7 +66,7 @@ func NativeProviderCapabilities() []ProviderCapability {
 			BaseURLOverridden:      env("OPENAI_BASE_URL") != "",
 		},
 		{
-			Protocols: []string{"responses"}, Controls: []string{"reasoning_effort", "openrouter"}, TranscriptContinuation: true,
+			Protocols: []string{"responses"}, Controls: []string{"reasoning_effort", "openrouter", agentcore.OpenRouterMaxPriceKey}, TranscriptContinuation: true,
 			AuthModes: []string{"api_key"}, RunCredentialsConfigured: env("AGENT_RUNTIME_MODEL_CREDENTIAL_ENCRYPTION_KEY") != "",
 			Name:              "openrouter",
 			Configured:        env("OPENROUTER_API_KEY") != "",
@@ -208,38 +211,69 @@ func (f EinoProviderFactory) ResolveNativeModel(ctx context.Context, execCtx *Ex
 		if strings.TrimSpace(f.OpenRouterAPIKey) == "" {
 			return nil, fmt.Errorf("openrouter API key is not configured")
 		}
+		extra, err := openRouterExtraFields(execCtx)
+		if err != nil {
+			return nil, err
+		}
 		maxTokens := f.maxTokens()
 		model, err := agenticopenai.NewResponsesModel(ctx, &agenticopenai.ResponsesConfig{
-			HTTPClient:  modelClient,
-			MaxRetries:  runRetries,
-			Reasoning:   reasoning,
-			APIKey:      strings.TrimSpace(f.OpenRouterAPIKey),
-			BaseURL:     resolveOpenRouterBaseURL(f.OpenRouterBaseURL),
-			Model:       modelName,
-			MaxTokens:   &maxTokens,
-			ExtraFields: openRouterExtraFields(execCtx),
+			HTTPClient: modelClient,
+			MaxRetries: runRetries,
+			Reasoning:  reasoning,
+			APIKey:     strings.TrimSpace(f.OpenRouterAPIKey),
+			BaseURL:    resolveOpenRouterBaseURL(f.OpenRouterBaseURL),
+			Model:      modelName,
+			MaxTokens:  &maxTokens,
 		})
 		if err != nil {
 			return nil, err
 		}
-		return EinoAgenticModelFactory{Model: model, Provider: provider}.ResolveNativeModel(ctx, execCtx, definitions)
+		routed := openRouterResponsesModel{ResponsesModel: model, fields: extra}
+		return EinoAgenticModelFactory{Model: routed, Provider: provider}.ResolveNativeModel(ctx, execCtx, definitions)
 	default:
 		return nil, fmt.Errorf("unsupported native Eino provider %q", provider)
 	}
 }
 
-func openRouterExtraFields(execCtx *ExecutionContext) map[string]any {
+// agenticopenai v0.2.2 omits ResponsesConfig.ExtraFields when building
+// request options. Bind the provider options on every call, including summaries.
+type openRouterResponsesModel struct {
+	*agenticopenai.ResponsesModel
+	fields map[string]any
+}
+
+func (m openRouterResponsesModel) Generate(ctx context.Context, in []*schema.AgenticMessage, opts ...einomodel.Option) (*schema.AgenticMessage, error) {
+	return m.ResponsesModel.Generate(ctx, in, append(opts, agenticopenai.WithExtraFields(m.fields))...)
+}
+
+func (m openRouterResponsesModel) Stream(ctx context.Context, in []*schema.AgenticMessage, opts ...einomodel.Option) (*schema.StreamReader[*schema.AgenticMessage], error) {
+	return m.ResponsesModel.Stream(ctx, in, append(opts, agenticopenai.WithExtraFields(m.fields))...)
+}
+
+func openRouterExtraFields(execCtx *ExecutionContext) (map[string]any, error) {
 	config, err := effectiveModelControls(execCtx)
-	if err != nil || config.OpenRouter == nil || config.OpenRouter.Provider == nil {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	quantizations := normalizedOpenRouterQuantizations(config.OpenRouter.Provider.Quantizations)
-	if len(quantizations) == 0 {
-		return nil
+	provider := map[string]any{}
+	if config.OpenRouter != nil && config.OpenRouter.Provider != nil {
+		if quantizations := normalizedOpenRouterQuantizations(config.OpenRouter.Provider.Quantizations); len(quantizations) > 0 {
+			provider["quantizations"] = quantizations
+		}
 	}
-	return map[string]any{
-		"provider": map[string]any{"quantizations": quantizations},
+	if execCtx != nil && execCtx.Run != nil {
+		price, err := agentcore.OpenRouterMaxPrice(execCtx.Run.Input.Metadata)
+		if err != nil {
+			return nil, err
+		}
+		if price != nil {
+			provider["max_price"] = price
+		}
 	}
+	if len(provider) == 0 {
+		return nil, nil
+	}
+	return map[string]any{"provider": provider}, nil
 }
 
 func normalizedOpenRouterQuantizations(values []string) []string {
