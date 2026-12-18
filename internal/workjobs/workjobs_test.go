@@ -700,12 +700,13 @@ func TestParentDelegatesWaitsAndJoinsSubtaskResults(t *testing.T) {
 	model := &scriptedWorker{script: submitAll}
 	model.parent = delegatingParent(25, &answer)
 	h := newHarness(t, tempDB(t), model)
-	agent := agentcore.Agent{AppID: testApp, ID: "lead", Name: "Lead", RuntimeKind: agentcore.RuntimeNativeSDK, ApprovalMode: "never",
+	agent := agentcore.Agent{AppID: testApp, ID: "lead", Name: "Lead", Provider: "openrouter", RuntimeKind: agentcore.RuntimeNativeSDK, ApprovalMode: "never",
 		AllowedTools: []string{"spawn_subtasks", "subtask_status", "wait_for_subtasks", "cancel_subtasks"}}
 	if err := h.store.CreateAgent(context.Background(), &agent); err != nil {
 		t.Fatal(err)
 	}
-	parent, err := h.engine.StartRun(context.Background(), engine.StartRunRequest{AppID: testApp, AgentID: "lead", Target: testTarget, Instructions: "Summarize the site."})
+	parent, err := h.engine.StartRun(context.Background(), engine.StartRunRequest{AppID: testApp, AgentID: "lead", Target: testTarget, Instructions: "Summarize the site.",
+		Metadata: map[string]any{agentcore.OpenRouterMaxPriceKey: map[string]float64{"prompt": 0.5, "completion": 2}, "parent_only": true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -735,6 +736,14 @@ func TestParentDelegatesWaitsAndJoinsSubtaskResults(t *testing.T) {
 	jobs, _ := h.store.ListWorkJobs(context.Background(), testApp)
 	if len(jobs) != 1 || jobs[0].ParentRunID != parent.ID {
 		t.Fatalf("subtask job = %+v", jobs)
+	}
+	worker, err := h.service.worker(context.Background(), testApp, jobs[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	price, err := agentcore.OpenRouterMaxPrice(worker.Metadata)
+	if err != nil || price["prompt"] != 0.5 || price["completion"] != 2 || worker.Metadata["parent_only"] != nil {
+		t.Fatalf("unexpected delegated metadata: %v, %v", worker.Metadata, err)
 	}
 	model.mu.Lock()
 	defer model.mu.Unlock()

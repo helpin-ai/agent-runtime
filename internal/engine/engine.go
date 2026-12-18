@@ -265,6 +265,17 @@ func (e *Engine) StartRun(ctx context.Context, req StartRunRequest) (*agentcore.
 	if err := modelauth.ValidateModel(req.Model); err != nil {
 		return nil, err
 	}
+	if price, err := agentcore.OpenRouterMaxPrice(req.Metadata); err != nil {
+		return nil, err
+	} else if price != nil {
+		provider := strings.TrimSpace(agent.Provider)
+		if req.Model != nil {
+			provider = req.Model.Provider
+		}
+		if agent.RuntimeKind != agentcore.RuntimeNativeSDK || (provider != "openrouter" && provider != "openrouter_responses") {
+			return nil, errors.New("openrouter_max_price requires a native OpenRouter model")
+		}
+	}
 	if err := e.admitModelEndpoint(req.AppID, req.Model); err != nil {
 		return nil, err
 	}
