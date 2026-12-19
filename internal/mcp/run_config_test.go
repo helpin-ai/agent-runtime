@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -180,6 +181,57 @@ func TestPrivateAddressIncludesSharedCarrierSpace(t *testing.T) {
 	if isPrivateAddress(net.ParseIP("8.8.8.8")) {
 		t.Fatal("expected public address to remain allowed")
 	}
+}
+
+func TestPrepareRunToolsOptionalServerChecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		expires := time.Now().Add(time.Minute)
+		cfg := RunConfig{
+			AllowedHosts: []string{"example.org"}, CredentialKey: []byte("0123456789abcdef0123456789abcdef"),
+			OptionalServerIDs: map[string]bool{"one": true},
+		}
+		stored, err := PrepareStoredServers("app", "run", []RunServerRequest{{
+			ServerID: "one", ServerName: "logs", Transport: agentcore.MCPTransportStreamableHTTP, URL: "https://example.org/mcp",
+			Tools:      []RunTool{{Name: "search", Access: agentcore.MCPToolAccessRead}},
+			Credential: &RunCredential{Type: CredentialBearerToken, AccessToken: "fixture", ExpiresAt: &expires},
+		}}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mem := store.NewMemory()
+		if err := mem.CreateAgent(ctx, &agentcore.Agent{ID: "agent", AppID: "app", Name: "Agent", RuntimeKind: agentcore.RuntimeNativeSDK}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.CreateRunWithMCP(ctx, &agentcore.AgentRun{ID: "run", AppID: "app", AgentID: "agent", Status: agentcore.RunStatusRunning}, stored); err != nil {
+			t.Fatal(err)
+		}
+		check := func(ctx context.Context, cfg RunConfig, want string) {
+			t.Helper()
+			_, allowed, state, closeTools, err := PrepareRunTools(ctx, mem, tools.NewRegistry(), "app", "run", cfg)
+			defer closeTools()
+			if want != "" {
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("want %q, got %v", want, err)
+				}
+			} else if err != nil || len(allowed) != 0 || !slices.Equal(state.UnavailableServers(), []string{"logs"}) {
+				t.Fatalf("expected skipped connection, got %v, %v, %v", allowed, state.MissingTools, err)
+			}
+		}
+		time.Sleep(2 * time.Minute)
+		check(ctx, cfg, "")
+		strict := cfg
+		strict.OptionalServerIDs = nil
+		check(ctx, strict, "requires authentication")
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		check(cancelled, cfg, "canceled")
+		denied := cfg
+		denied.AllowedHosts = []string{"other.example.org"}
+		check(ctx, denied, "URL is no longer allowed")
+		cfg.CredentialKey = make([]byte, 32)
+		check(ctx, cfg, "decrypt credential")
+	})
 }
 
 func TestPrepareRunToolsConnectsAndAuditsRemoteTool(t *testing.T) {

@@ -23,6 +23,7 @@ type ExecutionContext struct {
 	TargetContext             *host.TargetContext
 	WorkspaceLease            *agentcore.WorkspaceLease
 	AllowedTools              map[string]bool
+	UnavailableMCPServers     []string
 	Tools                     *tools.Registry
 	WorkspaceManager          tools.WorkspaceManager
 	SkillRefs                 []agentcore.SkillRef

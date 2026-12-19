@@ -872,6 +872,9 @@ func nativeSystemPrompt(execCtx *ExecutionContext) string {
 		return ""
 	}
 	parts := []string{strings.TrimSpace(execCtx.Agent.SystemPrompt), nativeTranscriptGuidance}
+	if len(execCtx.UnavailableMCPServers) > 0 {
+		parts = append(parts, "You cannot access "+strings.Join(execCtx.UnavailableMCPServers, ", ")+" this turn. Use the available tools. If the missing data affects the answer, explain what you could not verify.")
+	}
 	if tools.RequiresCoding(execCtx.AllowedTools) {
 		parts = append(parts, "Before changing code, read applicable AGENTS.md instructions and project manifests. Make focused changes, preserve unrelated work, inspect the resulting diff, and report validation evidence. For reviews, identify the reviewed revision and give concrete findings with file locations; do not claim tests passed unless they ran successfully.")
 		if execCtx.AllowedTools["edit_file"] {

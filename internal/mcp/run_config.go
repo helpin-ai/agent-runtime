@@ -72,6 +72,9 @@ type RunCredential struct {
 }
 
 type RunConfig struct {
+	// OptionalServerIDs is scoped to one run. Startup may skip unreachable
+	// servers and expired credentials. Integrity and policy checks still apply.
+	OptionalServerIDs   map[string]bool
 	FieldMaps           *FieldMapCache
 	CredentialKey       []byte
 	AllowHTTP           bool
@@ -434,16 +437,37 @@ type connectedRunProvider struct {
 // adapter may convert into model-visible tool output.
 type AuthenticationState struct {
 	failure atomic.Pointer[AuthenticationError]
-	// MissingTools lists authorized tools the remote server no longer exposes;
-	// the run continues without them.
+	// MissingTools lists authorized tools unavailable for this turn.
 	MissingTools []MissingTool
 }
 
-// MissingTool is an app-authorized MCP tool absent from the server's live list.
+// MissingTool is an app-authorized MCP tool that discovery could not provide.
 type MissingTool struct {
 	ServerID   string
 	ServerName string
 	Tool       string
+	Reason     string
+}
+
+// UnavailableServers returns validated server names only, never provider diagnostics.
+func (s *AuthenticationState) UnavailableServers() []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, missing := range s.MissingTools {
+		if missing.Reason == "server_unavailable" && !seen[missing.ServerName] {
+			names = append(names, missing.ServerName)
+			seen[missing.ServerName] = true
+		}
+	}
+	return names
+}
+
+func (s *AuthenticationState) markUnavailable(server agentcore.RunMCPServer) {
+	for _, tool := range server.Tools {
+		s.MissingTools = append(s.MissingTools, MissingTool{
+			ServerID: server.ServerID, ServerName: server.ServerName, Tool: tool.Name, Reason: "server_unavailable",
+		})
+	}
 }
 
 func (s *AuthenticationState) Failure() *AuthenticationError {
@@ -460,13 +484,6 @@ func (s *AuthenticationState) record(failure *AuthenticationError) {
 }
 
 func connectRunProvider(ctx context.Context, server agentcore.RunMCPServer, credential *RunCredential, cfg RunConfig, authState *AuthenticationState) (*connectedRunProvider, error) {
-	if server.Transport != agentcore.MCPTransportStreamableHTTP {
-		return nil, fmt.Errorf("unsupported stored MCP transport %q", server.Transport)
-	}
-	parsed, err := validateRunServerURL(server.URL, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("stored MCP URL is no longer allowed: %w", err)
-	}
 	headers := http.Header{}
 	if credential != nil {
 		switch credential.Type {
@@ -478,10 +495,10 @@ func connectRunProvider(ctx context.Context, server agentcore.RunMCPServer, cred
 			}
 		}
 	}
-	httpClient, unauthorized := safeRunHTTPClientWithAuthStatus(parsed.String(), headers, cfg)
+	httpClient, unauthorized := safeRunHTTPClientWithAuthStatus(server.URL, headers, cfg)
 	client := protocol.NewClient(&protocol.Implementation{Name: "agent-runtime", Version: "0.3.0"}, nil)
 	session, err := client.Connect(ctx, &protocol.StreamableClientTransport{
-		Endpoint: parsed.String(), HTTPClient: httpClient, DisableStandaloneSSE: true, MaxRetries: -1,
+		Endpoint: server.URL, HTTPClient: httpClient, DisableStandaloneSSE: true, MaxRetries: -1,
 	}, nil)
 	if err != nil {
 		if unauthorized.Load() {
@@ -493,6 +510,41 @@ func connectRunProvider(ctx context.Context, server agentcore.RunMCPServer, cred
 		session: session, serverID: server.ServerID, serverName: server.ServerName,
 		unauthorized: unauthorized, authState: authState,
 	}, nil
+}
+
+// Discover the entire catalog before registering any tools. A failed page
+// must not leave a partially usable server in this run's registry.
+func discoverRunTools(ctx context.Context, server agentcore.RunMCPServer, credential *RunCredential, cfg RunConfig, state *AuthenticationState) (*connectedRunProvider, map[string]*protocol.Tool, error) {
+	if cfg.OptionalServerIDs[server.ServerID] {
+		timeout := cfg.ConnectTimeout
+		if timeout <= 0 || timeout > 10*time.Second {
+			timeout = 10 * time.Second
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	provider, err := connectRunProvider(ctx, server, credential, cfg, state)
+	if err != nil {
+		var statusErr *authenticationStatusError
+		if errors.As(err, &statusErr) {
+			return nil, nil, &AuthenticationError{ServerID: server.ServerID, ServerName: server.ServerName, Reason: "unauthorized", Err: err}
+		}
+		return nil, nil, fmt.Errorf("connect MCP server %q: %w", server.ServerName, err)
+	}
+	available := map[string]*protocol.Tool{}
+	for remoteTool, err := range provider.session.Tools(ctx, nil) {
+		if err != nil {
+			_ = provider.Close()
+			var statusErr *authenticationStatusError
+			if errors.As(err, &statusErr) || provider.unauthorized.Load() {
+				return nil, nil, &AuthenticationError{ServerID: server.ServerID, ServerName: server.ServerName, Reason: "unauthorized", Err: err}
+			}
+			return nil, nil, fmt.Errorf("list MCP tools from %q: %w", server.ServerName, err)
+		}
+		available[remoteTool.Name] = remoteTool
+	}
+	return provider, available, nil
 }
 
 func (p *connectedRunProvider) authenticationError(err error) *AuthenticationError {
@@ -663,8 +715,26 @@ func PrepareRunTools(ctx context.Context, store agentcore.Store, base *tools.Reg
 		}
 	}
 	for _, server := range servers {
+		if err := ctx.Err(); err != nil {
+			closeAll()
+			return nil, nil, authState, func() {}, err
+		}
+		if server.Transport != agentcore.MCPTransportStreamableHTTP {
+			closeAll()
+			return nil, nil, authState, func() {}, fmt.Errorf("unsupported stored MCP transport %q", server.Transport)
+		}
+		parsed, err := validateRunServerURL(server.URL, cfg)
+		if err != nil {
+			closeAll()
+			return nil, nil, authState, func() {}, fmt.Errorf("stored MCP URL is no longer allowed: %w", err)
+		}
+		server.URL = parsed.String()
 		credential, err := decryptCredential(cfg.CredentialKey, server)
 		if err != nil {
+			if cfg.OptionalServerIDs[server.ServerID] && errors.Is(err, errCredentialExpired) {
+				authState.markUnavailable(server)
+				continue
+			}
 			closeAll()
 			if errors.Is(err, errCredentialExpired) {
 				return nil, nil, authState, func() {}, &AuthenticationError{
@@ -674,30 +744,18 @@ func PrepareRunTools(ctx context.Context, store agentcore.Store, base *tools.Reg
 			}
 			return nil, nil, authState, func() {}, fmt.Errorf("MCP server %q: %w", server.ServerName, err)
 		}
-		provider, err := connectRunProvider(ctx, server, credential, cfg, authState)
+		provider, available, err := discoverRunTools(ctx, server, credential, cfg, authState)
 		if err != nil {
-			closeAll()
-			var statusErr *authenticationStatusError
-			if errors.As(err, &statusErr) {
-				return nil, nil, authState, func() {}, &AuthenticationError{
-					ServerID: server.ServerID, ServerName: server.ServerName,
-					Reason: "unauthorized", Err: err,
-				}
+			if cfg.OptionalServerIDs[server.ServerID] && ctx.Err() == nil {
+				slog.WarnContext(ctx, "optional MCP server unavailable at startup",
+					"app_id", appID, "run_id", runID, "server_id", server.ServerID)
+				authState.markUnavailable(server)
+				continue
 			}
-			return nil, nil, authState, func() {}, fmt.Errorf("connect MCP server %q: %w", server.ServerName, err)
+			closeAll()
+			return nil, nil, authState, func() {}, err
 		}
 		providers = append(providers, provider)
-		available := map[string]*protocol.Tool{}
-		for remoteTool, listErr := range provider.session.Tools(ctx, nil) {
-			if listErr != nil {
-				closeAll()
-				if authErr := provider.authenticationError(listErr); authErr != nil {
-					return nil, nil, authState, func() {}, authErr
-				}
-				return nil, nil, authState, func() {}, fmt.Errorf("list MCP tools from %q: %w", server.ServerName, listErr)
-			}
-			available[remoteTool.Name] = remoteTool
-		}
 		for _, policy := range server.Tools {
 			remoteTool := available[policy.Name]
 			if remoteTool == nil {

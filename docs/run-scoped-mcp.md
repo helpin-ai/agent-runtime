@@ -286,10 +286,27 @@ The SDK sends credentials only in start or credential-rotation requests.
 `AgentRun`, list/search responses, events, messages, artifacts, tool-call
 records, and rotation responses do not contain the credential.
 
+## Optional connections
+
+The host can set `metadata.optional_mcp_server_ids` to an array of attached
+`server_id` values when a turn can continue with other tools. For example,
+`{"metadata":{"optional_mcp_server_ids":["logs"]}}` makes only the logs
+connection optional. All other connections keep their usual startup policy.
+
+For these servers the runtime skips an expired run credential, a failed
+handshake (including HTTP 401 or 403) or failed tool discovery. Startup gets
+at most ten seconds per optional server. The runtime excludes all tools from
+that server for this turn and emits `mcp.tools_unavailable` with
+`reason` set to `server_unavailable` on its entry in `servers`. The native
+agent receives the connection names so it can explain any gaps in an answer.
+Discovery runs again on the next turn. Configuration and credential integrity
+checks still apply, as do the normal authentication rules for tool calls.
+
 ## Rotating a paused run credential
 
-If a connection returns HTTP 401 during MCP initialization or a later remote
-tool call, or its declared `expires_at` has passed, Agent Runtime pauses the run with
+If a required connection returns HTTP 401 during MCP initialization or its
+declared `expires_at` has passed, or any remote tool call returns HTTP 401,
+Agent Runtime pauses the run with
 `pause_reason=authentication` and creates an `authentication` interaction. The
 interaction request identifies only the MCP `server_id`, `server_name`, and
 reason.
@@ -360,10 +377,10 @@ deployment-owned backend integrations shared by many runs. Use `mcp_servers` on
 Run creation returns `400` for malformed URLs, unsupported transports,
 duplicate IDs or aliases, empty tool lists, invalid access classifications,
 expired credentials, forbidden headers, or missing encryption configuration.
-Execution fails with a server-specific error when the URL cannot be reached,
-the MCP handshake fails for a non-authentication reason, or an authorized tool
-is not advertised by the server. Expired or HTTP-401 credentials pause the run
-for host-managed credential rotation.
+Execution fails with a server-specific error when a required URL cannot be
+reached or its MCP handshake fails for a non-authentication reason.
+An individual tool missing from a successful discovery is omitted and
+reported in `mcp.tools_unavailable`.
 
 Relevant MCP references:
 
