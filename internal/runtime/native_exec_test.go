@@ -573,6 +573,16 @@ func TestNativeAdapterIncludesSkillInstructionsInSystemPrompt(t *testing.T) {
 	}
 }
 
+func TestNativeSystemPromptReportsUnavailableConnections(t *testing.T) {
+	prompt := nativeSystemPrompt(&ExecutionContext{
+		Agent:                 &agentcore.Agent{SystemPrompt: "Answer the question."},
+		UnavailableMCPServers: []string{"logs", "calendar"},
+	})
+	if !strings.Contains(prompt, "logs, calendar") || !strings.Contains(prompt, "explain what you could not verify") {
+		t.Fatalf("missing guidance about unavailable tools: %s", prompt)
+	}
+}
+
 func TestNativeSystemPromptIdentifiesPreparedRepositoryWorkspace(t *testing.T) {
 	prompt := nativeSystemPrompt(&ExecutionContext{
 		Agent: &agentcore.Agent{SystemPrompt: "Plan the task."},

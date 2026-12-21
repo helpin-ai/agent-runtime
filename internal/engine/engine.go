@@ -631,15 +631,40 @@ func (e *Engine) RunToolGateway(ctx context.Context, appID, runID string) (*mcp.
 		}
 		return nil, func() {}, err
 	}
-	registry, runAllowed, _, closeRunMCP, err := mcp.PrepareRunTools(ctx, e.cfg.Store, e.cfg.Tools, run.AppID, run.ID, e.cfg.RunMCP)
+	registry, allowed, _, closeRunMCP, err := e.prepareRunTools(ctx, agent, run)
 	if err != nil {
 		return nil, func() {}, err
 	}
+	return mcp.NewGatewayWithAllowed(e.cfg.Store, registry, allowed), closeRunMCP, nil
+}
+
+// Use the same run-local policy for adapter execution and gateway requests.
+// The host may opt specific attachments into best-effort startup. Omitted
+// or malformed metadata keeps the default required behavior.
+func (e *Engine) prepareRunTools(ctx context.Context, agent *agentcore.Agent, run *agentcore.AgentRun) (*tools.Registry, map[string]bool, *mcp.AuthenticationState, func(), error) {
+	cfg := e.cfg.RunMCP
+	cfg.OptionalServerIDs = nil
+	if raw := run.Input.Metadata["optional_mcp_server_ids"]; raw != nil {
+		var ids []string
+		if encoded, err := json.Marshal(raw); err == nil && json.Unmarshal(encoded, &ids) == nil && !slices.Contains(ids, "") {
+			cfg.OptionalServerIDs = make(map[string]bool, len(ids))
+			for _, id := range ids {
+				cfg.OptionalServerIDs[id] = true
+			}
+		}
+	}
+	registry, attached, state, closeTools, err := mcp.PrepareRunTools(ctx, e.cfg.Store, e.cfg.Tools, run.AppID, run.ID, cfg)
+	if err != nil {
+		return nil, nil, state, closeTools, err
+	}
 	allowed := tools.AllowedSet(agent, run.Input.AllowedTools)
-	for name := range runAllowed {
+	for name := range attached {
 		allowed[name] = true
 	}
-	return mcp.NewGatewayWithAllowed(e.cfg.Store, registry, allowed), closeRunMCP, nil
+	for _, missing := range state.MissingTools {
+		delete(allowed, mcp.RunToolAlias(missing.ServerName, missing.Tool))
+	}
+	return registry, allowed, state, closeTools, nil
 }
 
 func (e *Engine) CancelRun(ctx context.Context, appID, runID string) (*agentcore.AgentRun, error) {
@@ -1643,7 +1668,7 @@ func (e *Engine) ExecuteRunOnce(ctx context.Context, appID, runID string) (*runt
 		e.failRun(ctx, run, err.Error())
 		return nil, err
 	}
-	runTools, runMCPAllowed, runMCPAuth, closeRunMCP, err := mcp.PrepareRunTools(ctx, e.cfg.Store, e.cfg.Tools, run.AppID, run.ID, e.cfg.RunMCP)
+	runTools, allowedTools, runMCPAuth, closeRunMCP, err := e.prepareRunTools(ctx, agent, run)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -1663,10 +1688,6 @@ func (e *Engine) ExecuteRunOnce(ctx context.Context, appID, runID string) (*runt
 	}
 	defer closeRunMCP()
 	e.emitMissingMCPTools(ctx, run, runMCPAuth)
-	allowedTools := tools.AllowedSet(agent, run.Input.AllowedTools)
-	for name := range runMCPAllowed {
-		allowedTools[name] = true
-	}
 	e.workJobWorkerTools(ctx, run, allowedTools)
 	activeSkillRefs := skillResolution.CoreRefs
 	activeSkillDefinitions := skillResolution.Definitions
@@ -1684,6 +1705,7 @@ func (e *Engine) ExecuteRunOnce(ctx context.Context, appID, runID string) (*runt
 		TargetContext:             targetContext,
 		WorkspaceLease:            workspaceLease,
 		AllowedTools:              allowedTools,
+		UnavailableMCPServers:     runMCPAuth.UnavailableServers(),
 		Tools:                     runTools,
 		WorkspaceManager:          engineWorkspaceManager{engine: e, agent: agent, run: run, targetContext: targetContext},
 		SkillRefs:                 activeSkillRefs,
@@ -2889,8 +2911,8 @@ func (e *Engine) emitRunEvent(ctx context.Context, run *agentcore.AgentRun, even
 	})
 }
 
-// emitMissingMCPTools tells the host app which authorized MCP tools a server no
-// longer exposes, so it can refresh its stale tool list.
+// emitMissingMCPTools distinguishes an unreachable server from an individual
+// tool that disappeared from a successfully discovered catalog.
 func (e *Engine) emitMissingMCPTools(ctx context.Context, run *agentcore.AgentRun, state *mcp.AuthenticationState) {
 	if state == nil || len(state.MissingTools) == 0 {
 		return
@@ -2901,6 +2923,9 @@ func (e *Engine) emitMissingMCPTools(ctx context.Context, run *agentcore.AgentRu
 		entry := byServer[missing.ServerID]
 		if entry == nil {
 			entry = map[string]interface{}{"server_id": missing.ServerID, "server_name": missing.ServerName, "tools": []string{}}
+			if missing.Reason != "" {
+				entry["reason"] = missing.Reason
+			}
 			byServer[missing.ServerID] = entry
 			servers = append(servers, entry)
 		}
